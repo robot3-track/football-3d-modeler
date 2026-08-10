@@ -1,19 +1,77 @@
 import { NextResponse } from 'next/server';
-import { callRoboflowWorkflow, parseRoboflowWorkflowResponse } from '../../../lib/roboflow';
+
+const WORKFLOW_URL =
+  'https://serverless.roboflow.com/infer/workflows/yolo-soccer-data/soccer-vsoccer-3ezqd-qdvg3-1-yolo11n-t1-logic';
+
+function unwrapRoboflowValue(value: any) {
+  if (value && typeof value === 'object' && 'value' in value) return value.value;
+  return value;
+}
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { imageBase64 } = body;
+    const { imageBase64 } = await request.json();
 
     if (!imageBase64 || typeof imageBase64 !== 'string') {
-      return NextResponse.json({ success: false, error: 'Missing imageBase64 in request body.' }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: 'Missing imageBase64' },
+        { status: 400 }
+      );
     }
 
-    const workflowResponse = await callRoboflowWorkflow(imageBase64);
-    const predictions = parseRoboflowWorkflowResponse(workflowResponse);
+    const cleanBase64 = imageBase64.replace(
+      /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
+      ''
+    );
 
-    return NextResponse.json({ success: true, predictions });
+    const rfRes = await fetch(WORKFLOW_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: process.env.ROBOFLOW_API_KEY,
+        inputs: {
+          image: {
+            type: 'base64',
+            value: cleanBase64,
+          },
+        },
+      }),
+    });
+
+    const result = await rfRes.json();
+
+    if (!rfRes.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Roboflow Workflow request failed',
+          details: result,
+        },
+        { status: rfRes.status }
+      );
+    }
+
+    const output = result?.outputs?.[0] ?? {};
+
+    const fieldPositions =
+      unwrapRoboflowValue(output.field_positions) ??
+      unwrapRoboflowValue(output.fieldPositions) ??
+      [];
+
+    const trackedPredictions =
+      unwrapRoboflowValue(output.tracked_predictions) ??
+      unwrapRoboflowValue(output.predictions) ??
+      [];
+
+    const outputImage = unwrapRoboflowValue(output.output_image) ?? null;
+
+    return NextResponse.json({
+      success: true,
+      fieldPositions,
+      trackedPredictions,
+      outputImage,
+      raw: output,
+    });
 
   } catch (error: unknown) {
     console.error("Internal Worker Error:", error);

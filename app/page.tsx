@@ -304,60 +304,82 @@ export default function Home() {
     return null;
   };
 
-  const normalizeRoboflowPredictions = (predictions: unknown, homography: number[][] | null): FrameData => {
-    const rawPreds = Array.isArray(predictions)
-      ? predictions
-      : typeof predictions === 'object' && predictions != null
-      ? [predictions]
-      : [];
+  const normalizeRoboflowFieldPositions = (
+    fieldPositions: unknown,
+    homography: number[][] | null
+  ): FrameData => {
+    const rawPositions = Array.isArray(fieldPositions) ? fieldPositions : [];
 
     const players: Record<string, PlayerDetection> = {};
     const debugBoxes: FrameData['debugBoxes'] = [];
     let ball: FrameData['ball'] = null;
-    let nextId = 1;
 
-    rawPreds.forEach((prediction: any) => {
-      const box = getPredictionBox(prediction);
-      if (!box) return;
-      const label = String(prediction.label ?? prediction.class ?? prediction.name ?? prediction.object_class ?? '').toLowerCase();
-      const confidence = typeof prediction.confidence === 'number'
-        ? prediction.confidence
-        : typeof prediction.score === 'number'
-        ? prediction.score
-        : 1;
-      const centerX = box.minX + box.width / 2;
-      const centerY = box.minY + box.height / 2;
-      const projected = homography ? projectPoint(homography, centerX, centerY) : { x: 52.5, z: 34 };
-      const isBall = label.includes('ball');
-      const team: 'Dark' | 'Light' = label.includes('light') || label.includes('white') || label.includes('home') ? 'Light' : 'Dark';
+    rawPositions.forEach((item: any, idx: number) => {
+      const className = String(item.class_name ?? '').toLowerCase();
+      const trackerId =
+        item.tracker_id !== undefined && item.tracker_id !== null
+          ? String(item.tracker_id)
+          : `rf_${idx}`;
 
-      if (isBall) {
-        ball = projected;
-      } else {
-        const id = `p_${nextId++}`;
-        players[id] = {
-          id,
-          x: Number(projected.x.toFixed(2)),
-          z: Number(projected.z.toFixed(2)),
-          team,
-          weight: confidence,
-          box: {
-            minX: box.minX,
-            minY: box.minY,
-            maxX: box.minX + box.width,
-            maxY: box.minY + box.height
-          }
-        };
+      const confidence =
+        typeof item.confidence === 'number' ? item.confidence : 1;
+
+      const footpoint = item.footpoint_px;
+      if (!footpoint || typeof footpoint.x !== 'number' || typeof footpoint.y !== 'number') {
+        return;
       }
 
-      debugBoxes.push({
-        minX: box.minX,
-        minY: box.minY,
-        maxX: box.minX + box.width,
-        maxY: box.minY + box.height,
+      const projected = homography
+        ? projectPoint(homography, footpoint.x, footpoint.y)
+        : { x: 52.5, z: 34 };
+
+      const bbox = Array.isArray(item.bbox_xyxy) ? item.bbox_xyxy : null;
+
+      const box = bbox && bbox.length === 4
+        ? {
+            minX: Number(bbox[0]),
+            minY: Number(bbox[1]),
+            maxX: Number(bbox[2]),
+            maxY: Number(bbox[3]),
+          }
+        : undefined;
+
+      if (className.includes('ball')) {
+        ball = {
+          x: Number(projected.x.toFixed(2)),
+          z: Number(projected.z.toFixed(2)),
+        };
+        return;
+      }
+
+      const team: 'Dark' | 'Light' =
+        className.includes('light') ||
+        className.includes('white') ||
+        className.includes('home')
+          ? 'Light'
+          : 'Dark';
+
+      const id = `rf_${trackerId}`;
+
+      players[id] = {
+        id,
+        x: Number(projected.x.toFixed(2)),
+        z: Number(projected.z.toFixed(2)),
         team,
-        weight: confidence
-      });
+        weight: confidence,
+        box,
+      };
+
+      if (box) {
+        debugBoxes.push({
+          minX: box.minX,
+          minY: box.minY,
+          maxX: box.maxX,
+          maxY: box.maxY,
+          team,
+          weight: Number(confidence.toFixed(2)),
+        });
+      }
     });
 
     return { players, ball, debugBoxes };
@@ -379,17 +401,21 @@ export default function Home() {
 
   const sendRoboflowFrame = async (imageBase64: string) => {
     console.debug('Sending frame to /api/track');
+
     const res = await fetch('/api/track', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ imageBase64 })
     });
+
     const json = await res.json();
+
     if (!res.ok || json?.success !== true) {
       console.error('Roboflow proxy response failed', res.status, json);
       throw new Error(json?.error ?? `Roboflow proxy request failed (${res.status})`);
     }
-    return json.predictions;
+
+    return json.fieldPositions;
   };
 
   const startRoboflowPolling = () => {
@@ -402,8 +428,8 @@ export default function Home() {
       if (!imageBase64) return;
       isRoboflowProcessingRef.current = true;
       try {
-        const predictions = await sendRoboflowFrame(imageBase64);
-        const normalized = normalizeRoboflowPredictions(predictions, homographyMatrix);
+        const fieldPositions = await sendRoboflowFrame(imageBase64);
+        const normalized = normalizeRoboflowFieldPositions(fieldPositions, homographyMatrix);
         setLiveFrameData(normalized);
       } catch (error: any) {
         console.error('Roboflow polling error:', error);
