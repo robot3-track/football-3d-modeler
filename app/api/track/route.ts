@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { callRoboflowWorkflow, parseRoboflowWorkflowResponse } from '@/lib/roboflow';
+import { callRoboflowWorkflow, parseRoboflowWorkflowResponse } from '../../../lib/roboflow';
 
 export async function POST(request: Request) {
   try {
