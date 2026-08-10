@@ -666,7 +666,7 @@ export default function Home() {
       <div className="w-full border-b border-neutral-800 px-6 py-3 bg-neutral-900 flex justify-between items-center z-50">
         <div className="flex items-center gap-3">
           <div className={`w-2 h-2 rounded-full ${
-            engineStatus === 'YOLO_ONNX' ? 'bg-emerald-500 animate-pulse' : 
+            engineStatus === 'ROBOFLOW' ? 'bg-emerald-500 animate-pulse' : 
             engineStatus === 'PIXEL_BACKUP' ? 'bg-amber-500 animate-pulse' : 'bg-neutral-500'
           }`}></div>
           <span className="text-xs font-bold tracking-widest text-white uppercase">TACTICAL RADAR V19.0 [HYBRID ARCHITECTURE: POLYGON + YOLO]</span>
