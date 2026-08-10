@@ -12,10 +12,24 @@ export async function POST(request: Request) {
   try {
     const { imageBase64, fieldPolygon } = await request.json();
 
+    if (!process.env.ROBOFLOW_API_KEY) {
+      return NextResponse.json(
+        { success: false, error: 'Missing ROBOFLOW_API_KEY in .env.local' },
+        { status: 500 }
+      );
+    }
+
     const cleanBase64 = String(imageBase64 || '').replace(
       /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
       ''
     );
+
+    if (!cleanBase64) {
+      return NextResponse.json(
+        { success: false, error: 'Missing imageBase64' },
+        { status: 400 }
+      );
+    }
 
     const rfRes = await fetch(WORKFLOW_URL, {
       method: 'POST',
@@ -57,18 +71,23 @@ export async function POST(request: Request) {
       unwrapRoboflowValue(output.predictions) ??
       [];
 
+    const fieldCalibration =
+      unwrapRoboflowValue(output.field_calibration) ??
+      unwrapRoboflowValue(output.fieldCalibration) ??
+      null;
+
     const outputImage = unwrapRoboflowValue(output.output_image) ?? null;
 
     return NextResponse.json({
       success: true,
       fieldPositions,
       trackedPredictions,
+      fieldCalibration,
       outputImage,
       raw: output,
     });
-
   } catch (error: unknown) {
-    console.error("Internal Worker Error:", error);
+    console.error('Internal Worker Error:', error);
     const message = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
