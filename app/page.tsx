@@ -257,6 +257,8 @@ export default function Home() {
   const isRoboflowProcessingRef = useRef(false);
   const engineStatusRef = useRef(engineStatus);
   const isPlayingRef = useRef(isPlaying);
+  const polygonPointsRef = useRef<Point[]>([]);
+  const homographyMatrixRef = useRef<number[][] | null>(null);
 
   useEffect(() => {
     if (!canvasRef.current) canvasRef.current = document.createElement('canvas');
@@ -265,6 +267,8 @@ export default function Home() {
 
   useEffect(() => { engineStatusRef.current = engineStatus; }, [engineStatus]);
   useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
+  useEffect(() => { polygonPointsRef.current = polygonPoints; }, [polygonPoints]);
+  useEffect(() => { homographyMatrixRef.current = homographyMatrix; }, [homographyMatrix]);
 
   const stopRoboflowPolling = () => {
     if (roboflowIntervalRef.current !== null) {
@@ -428,8 +432,8 @@ export default function Home() {
       if (!imageBase64) return;
       isRoboflowProcessingRef.current = true;
       try {
-        const fieldPositions = await sendRoboflowFrame(imageBase64, polygonPoints);
-        const normalized = normalizeRoboflowFieldPositions(fieldPositions, homographyMatrix);
+        const fieldPositions = await sendRoboflowFrame(imageBase64, polygonPointsRef.current);
+        const normalized = normalizeRoboflowFieldPositions(fieldPositions, homographyMatrixRef.current);
         setLiveFrameData(normalized);
       } catch (error: any) {
         console.error('Roboflow polling error:', error);
