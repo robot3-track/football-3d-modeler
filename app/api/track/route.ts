@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 type Point = { x: number; y: number };
 
 const WORKFLOW_URL =
-  'https://serverless.roboflow.com/infer/workflows/yolo-soccer-data/soccer-vsoccer-3ezqd-qdvg3-1-yolo11n-t1-logic';
+  'https://serverless.roboflow.com/yolo-soccer-data/workflows/soccer-vsoccer-3ezqd-qdvg3-1-yolo11n-t1-logic';
 
 function unwrapRoboflowValue(value: any) {
   if (value && typeof value === 'object' && 'value' in value) return value.value;
