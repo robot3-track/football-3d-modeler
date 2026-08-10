@@ -378,6 +378,7 @@ export default function Home() {
   };
 
   const sendRoboflowFrame = async (imageBase64: string) => {
+    console.debug('Sending frame to /api/track');
     const res = await fetch('/api/track', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -385,7 +386,8 @@ export default function Home() {
     });
     const json = await res.json();
     if (!res.ok || json?.success !== true) {
-      throw new Error(json?.error ?? 'Roboflow proxy request failed');
+      console.error('Roboflow proxy response failed', res.status, json);
+      throw new Error(json?.error ?? `Roboflow proxy request failed (${res.status})`);
     }
     return json.predictions;
   };
@@ -452,8 +454,12 @@ export default function Home() {
 
   const captureBackgroundFrame = () => {
     if (!videoRef.current || !backgroundCanvasRef.current) return;
-    const bgCanvas = backgroundCanvasRef.current;
     const video = videoRef.current;
+    if (!video.videoWidth || !video.videoHeight) {
+      console.warn('Video metadata not available when capturing background frame.');
+      return;
+    }
+    const bgCanvas = backgroundCanvasRef.current;
     bgCanvas.width = video.videoWidth;
     bgCanvas.height = video.videoHeight;
     const bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
@@ -623,9 +629,16 @@ export default function Home() {
   // --- HYBRID START: ATTEMPT YOLO, FALLBACK TO PIXEL ---
   const lockPolygonAndStart = () => {
     if (polygonPoints.length < 4 || !videoRef.current) return;
+    if (!videoRef.current.videoWidth || !videoRef.current.videoHeight) {
+      setLastRoboflowError('Video metadata is not loaded yet. Wait for the video to finish loading before locking the polygon.');
+      return;
+    }
 
     const sortedCorners = extractFourCornersFromPolygon(polygonPoints);
-    if (!sortedCorners) return;
+    if (!sortedCorners) {
+      setLastRoboflowError('Unable to determine the four field corners from your polygon. Please redraw the calibration points.');
+      return;
+    }
 
     const undistortedSrcPoints = sortedCorners.map(pt => 
       undistortCoordinate(pt.x, pt.y, videoRef.current!.videoWidth, videoRef.current!.videoHeight, k1Distortion)
