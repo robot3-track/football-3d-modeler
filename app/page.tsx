@@ -413,6 +413,10 @@ export default function Home() {
     });
 
     const json = await res.json();
+    console.log('TRACK API RESPONSE', json);
+    console.log('FIELD POSITIONS COUNT', json?.fieldPositions?.length);
+    console.log('FIELD CALIBRATION', json?.fieldCalibration);
+    console.log('RAW WORKFLOW OUTPUT', json?.raw);
 
     if (!res.ok || json?.success !== true) {
       console.error('Roboflow proxy response failed', res.status, json);
