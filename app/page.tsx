@@ -3,7 +3,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Canvas } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
-import * as ort from 'onnxruntime-web';
 
 // --- INTERFACES ---
 interface Point { x: number; y: number; label?: string; }
@@ -239,9 +238,8 @@ export default function Home() {
   const [liveFrameData, setLiveFrameData] = useState<FrameData>({ players: {}, ball: null, debugBoxes: [] });
   
   // HYBRID ENGINE STATE
-  const [engineStatus, setEngineStatus] = useState<'IDLE' | 'YOLO_ONNX' | 'PIXEL_BACKUP'>('IDLE');
-  const [modelSession, setModelSession] = useState<ort.InferenceSession | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
+  const [engineStatus, setEngineStatus] = useState<'IDLE' | 'ROBOFLOW' | 'PIXEL_BACKUP'>('IDLE');
+  const [lastRoboflowError, setLastRoboflowError] = useState<string | null>(null);
 
   // V16 SLIDER STATES
   const [k1Distortion, setK1Distortion] = useState<number>(0.0);
@@ -255,24 +253,175 @@ export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const backgroundCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const roboflowIntervalRef = useRef<number | null>(null);
+  const isRoboflowProcessingRef = useRef(false);
+  const engineStatusRef = useRef(engineStatus);
+  const isPlayingRef = useRef(isPlaying);
 
   useEffect(() => {
     if (!canvasRef.current) canvasRef.current = document.createElement('canvas');
     if (!backgroundCanvasRef.current) backgroundCanvasRef.current = document.createElement('canvas');
+  }, []);
 
-    // Init ONNX Client Model
-    async function initONNX() {
-      try {
-        ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/';
-        const session = await ort.InferenceSession.create('/yolov8n.onnx', { executionProviders: ['wasm'] });
-        setModelSession(session);
-        console.log("Matrix Locked: Local YOLOv8 ONNX model loaded successfully.");
-      } catch (err) {
-        console.warn("Failed to load local ONNX model. Ensure yolov8n.onnx is in /public.", err);
+  useEffect(() => { engineStatusRef.current = engineStatus; }, [engineStatus]);
+  useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
+
+  const stopRoboflowPolling = () => {
+    if (roboflowIntervalRef.current !== null) {
+      window.clearInterval(roboflowIntervalRef.current);
+      roboflowIntervalRef.current = null;
+    }
+    isRoboflowProcessingRef.current = false;
+  };
+
+  const getPredictionBox = (prediction: any): { minX: number; minY: number; width: number; height: number } | null => {
+    if (!prediction || typeof prediction !== 'object') return null;
+    const maybeNumber = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
+    const x = maybeNumber(prediction.x) ?? maybeNumber(prediction.left);
+    const y = maybeNumber(prediction.y) ?? maybeNumber(prediction.top);
+    const width = maybeNumber(prediction.width);
+    const height = maybeNumber(prediction.height);
+    const xmin = maybeNumber(prediction.xmin);
+    const ymin = maybeNumber(prediction.ymin);
+    const xmax = maybeNumber(prediction.xmax);
+    const ymax = maybeNumber(prediction.ymax);
+
+    if (x !== undefined && y !== undefined && width !== undefined && height !== undefined) {
+      return { minX: x, minY: y, width, height };
+    }
+
+    if (xmin !== undefined && ymin !== undefined && xmax !== undefined && ymax !== undefined) {
+      return { minX: xmin, minY: ymin, width: xmax - xmin, height: ymax - ymin };
+    }
+
+    if (Array.isArray(prediction.bbox) && prediction.bbox.length === 4) {
+      const [bx, by, bw, bh] = prediction.bbox;
+      if ([bx, by, bw, bh].every(v => typeof v === 'number')) {
+        return { minX: bx, minY: by, width: bw, height: bh };
       }
     }
-    initONNX();
-  }, []);
+
+    return null;
+  };
+
+  const normalizeRoboflowPredictions = (predictions: unknown, homography: number[][] | null): FrameData => {
+    const rawPreds = Array.isArray(predictions)
+      ? predictions
+      : typeof predictions === 'object' && predictions != null
+      ? [predictions]
+      : [];
+
+    const players: Record<string, PlayerDetection> = {};
+    const debugBoxes: FrameData['debugBoxes'] = [];
+    let ball: FrameData['ball'] = null;
+    let nextId = 1;
+
+    rawPreds.forEach((prediction: any) => {
+      const box = getPredictionBox(prediction);
+      if (!box) return;
+      const label = String(prediction.label ?? prediction.class ?? prediction.name ?? prediction.object_class ?? '').toLowerCase();
+      const confidence = typeof prediction.confidence === 'number'
+        ? prediction.confidence
+        : typeof prediction.score === 'number'
+        ? prediction.score
+        : 1;
+      const centerX = box.minX + box.width / 2;
+      const centerY = box.minY + box.height / 2;
+      const projected = homography ? projectPoint(homography, centerX, centerY) : { x: 52.5, z: 34 };
+      const isBall = label.includes('ball');
+      const team: 'Dark' | 'Light' = label.includes('light') || label.includes('white') || label.includes('home') ? 'Light' : 'Dark';
+
+      if (isBall) {
+        ball = projected;
+      } else {
+        const id = `p_${nextId++}`;
+        players[id] = {
+          id,
+          x: Number(projected.x.toFixed(2)),
+          z: Number(projected.z.toFixed(2)),
+          team,
+          weight: confidence,
+          box: {
+            minX: box.minX,
+            minY: box.minY,
+            maxX: box.minX + box.width,
+            maxY: box.minY + box.height
+          }
+        };
+      }
+
+      debugBoxes.push({
+        minX: box.minX,
+        minY: box.minY,
+        maxX: box.minX + box.width,
+        maxY: box.minY + box.height,
+        team,
+        weight: confidence
+      });
+    });
+
+    return { players, ball, debugBoxes };
+  };
+
+  const captureVideoFrame = (): string | null => {
+    if (!videoRef.current || !canvasRef.current || videoRef.current.videoWidth === 0) return null;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.7);
+  };
+
+  const sendRoboflowFrame = async (imageBase64: string) => {
+    const res = await fetch('/api/track', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64 })
+    });
+    const json = await res.json();
+    if (!res.ok || json?.success !== true) {
+      throw new Error(json?.error ?? 'Roboflow proxy request failed');
+    }
+    return json.predictions;
+  };
+
+  const startRoboflowPolling = () => {
+    if (roboflowIntervalRef.current !== null || !homographyMatrix) return;
+    setEngineStatus('ROBOFLOW');
+    setLastRoboflowError(null);
+    roboflowIntervalRef.current = window.setInterval(async () => {
+      if (isRoboflowProcessingRef.current || !isPlayingRef.current || engineStatusRef.current !== 'ROBOFLOW') return;
+      const imageBase64 = captureVideoFrame();
+      if (!imageBase64) return;
+      isRoboflowProcessingRef.current = true;
+      try {
+        const predictions = await sendRoboflowFrame(imageBase64);
+        const normalized = normalizeRoboflowPredictions(predictions, homographyMatrix);
+        setLiveFrameData(normalized);
+      } catch (error: any) {
+        console.error('Roboflow polling error:', error);
+        setLastRoboflowError(error?.message ?? 'Unknown Roboflow error');
+        setEngineStatus('PIXEL_BACKUP');
+        stopRoboflowPolling();
+      } finally {
+        isRoboflowProcessingRef.current = false;
+      }
+    }, 400);
+  };
+
+  useEffect(() => {
+    if (isPlaying && engineStatus === 'ROBOFLOW') {
+      startRoboflowPolling();
+    } else {
+      stopRoboflowPolling();
+    }
+    return () => stopRoboflowPolling();
+  }, [isPlaying, engineStatus, homographyMatrix]);
 
   const handleVideoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.[0]) {
@@ -285,12 +434,13 @@ export default function Home() {
 
   const resetCalibration = () => {
     if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-    if (socketRef.current) socketRef.current.close();
+    stopRoboflowPolling();
     setPolygonPoints([]);
     setIsLocked(false);
     setHomographyMatrix(null);
     setIsPlaying(false);
     setEngineStatus('IDLE');
+    setLastRoboflowError(null);
     setLiveFrameData({ players: {}, ball: null, debugBoxes: [] });
   };
 
@@ -319,9 +469,8 @@ export default function Home() {
       return;
     }
 
-    // BYPASS HEAVY PIXEL MATH IF YOLO SERVER/CLIENT IS CONNECTED
-    if (engineStatus === 'YOLO_ONNX' && !modelSession) {
-      // If handling via websocket, we skip local logic. If local ONNX is ready, we'd run inference here.
+    // BYPASS HEAVY PIXEL MATH IF ROBOFLOW IS CONNECTED
+    if (engineStatus === 'ROBOFLOW') {
       animFrameRef.current = requestAnimationFrame(runVisionLoop);
       return;
     }
@@ -449,7 +598,7 @@ export default function Home() {
     }
 
     animFrameRef.current = requestAnimationFrame(runVisionLoop);
-  }, [isPlaying, homographyMatrix, polygonPoints, k1Distortion, luminanceThreshold, clusteringRadius, minPixelWeight, motionSensitivity, engineStatus, modelSession]);
+  }, [isPlaying, homographyMatrix, polygonPoints, k1Distortion, luminanceThreshold, clusteringRadius, minPixelWeight, motionSensitivity, engineStatus]);
 
   useEffect(() => {
     if (isPlaying) {
@@ -492,45 +641,12 @@ export default function Home() {
     setHomographyMatrix(solveHomography(undistortedSrcPoints, dstPoints));
     captureBackgroundFrame();
     setIsLocked(true);
-    
-    // Attempt WebSocket Connection
-    const ws = new WebSocket("ws://127.0.0.1:8000/radar-stream");
-    socketRef.current = ws;
-
-    ws.onopen = () => {
-      console.log("🚀 YOLO Server Connected.");
-      setEngineStatus('YOLO_ONNX');
-      ws.send(JSON.stringify({
-        videoPath: videoName, 
-        corners: sortedCorners.map(pt => [pt.x, pt.y])
-      }));
-      setIsPlaying(true);
-      videoRef.current?.play();
-    };
-
-    ws.onmessage = (event) => {
-      const incomingData = JSON.parse(event.data);
-      if (incomingData.error) return;
-      setLiveFrameData({
-        players: incomingData.players,
-        ball: incomingData.ball,
-        debugBoxes: incomingData.debugBoxes
-      });
-    };
-
-    ws.onerror = () => {
-      console.warn("⚠️ YOLO Server unreachable. Engaging HTML5 Pixel Differential Engine.");
-      ws.close();
-      setEngineStatus('PIXEL_BACKUP');
-      setIsPlaying(true);
-      videoRef.current?.play();
-    };
-
-    ws.onclose = () => {
-      if (engineStatus !== 'PIXEL_BACKUP') {
-        console.log("🔌 Primary Connection Closed.");
-      }
-    };
+    setLastRoboflowError(null);
+    setEngineStatus('ROBOFLOW');
+    setIsPlaying(true);
+    videoRef.current?.play().catch(() => {
+      console.warn('Unable to autoplay video after polygon lock.');
+    });
   };
 
   const getScale = () => {
@@ -584,7 +700,7 @@ export default function Home() {
                     <span className="text-[10px] uppercase font-bold text-teal-400">Motion Sensitivity</span>
                     <span className="text-[10px] text-neutral-400">{motionSensitivity}</span>
                   </div>
-                  <input type="range" min="10" max="80" step="1" value={motionSensitivity} onChange={(e) => setMotionSensitivity(parseInt(e.target.value))} className="w-full cursor-pointer accent-teal-500" disabled={engineStatus === 'YOLO_ONNX'}/>
+                  <input type="range" min="10" max="80" step="1" value={motionSensitivity} onChange={(e) => setMotionSensitivity(parseInt(e.target.value))} className="w-full cursor-pointer accent-teal-500" disabled={engineStatus === 'ROBOFLOW'}/>
                 </div>
 
                 <div className="flex flex-col gap-2">
@@ -592,7 +708,7 @@ export default function Home() {
                     <span className="text-[10px] uppercase font-bold text-amber-400">Kit Luminance Split</span>
                     <span className="text-[10px] text-neutral-400">{luminanceThreshold}</span>
                   </div>
-                  <input type="range" min="30" max="200" step="1" value={luminanceThreshold} onChange={(e) => setLuminanceThreshold(parseInt(e.target.value))} className="w-full cursor-pointer accent-amber-500" disabled={engineStatus === 'YOLO_ONNX'}/>
+                  <input type="range" min="30" max="200" step="1" value={luminanceThreshold} onChange={(e) => setLuminanceThreshold(parseInt(e.target.value))} className="w-full cursor-pointer accent-amber-500" disabled={engineStatus === 'ROBOFLOW'}/>
                 </div>
 
                 <div className="flex flex-col gap-2">
@@ -600,7 +716,7 @@ export default function Home() {
                     <span className="text-[10px] uppercase font-bold text-fuchsia-400">Cluster Radius (Meters)</span>
                     <span className="text-[10px] text-neutral-400">{clusteringRadius.toFixed(1)}m</span>
                   </div>
-                  <input type="range" min="1.0" max="8.0" step="0.1" value={clusteringRadius} onChange={(e) => setClusteringRadius(parseFloat(e.target.value))} className="w-full cursor-pointer accent-fuchsia-500" disabled={engineStatus === 'YOLO_ONNX'}/>
+                  <input type="range" min="1.0" max="8.0" step="0.1" value={clusteringRadius} onChange={(e) => setClusteringRadius(parseFloat(e.target.value))} className="w-full cursor-pointer accent-fuchsia-500" disabled={engineStatus === 'ROBOFLOW'}/>
                 </div>
 
                 <div className="flex flex-col gap-2">
@@ -608,7 +724,7 @@ export default function Home() {
                     <span className="text-[10px] uppercase font-bold text-red-400">Min Pixel Mass</span>
                     <span className="text-[10px] text-neutral-400">{minPixelWeight} px</span>
                   </div>
-                  <input type="range" min="1" max="150" step="1" value={minPixelWeight} onChange={(e) => setMinPixelWeight(parseInt(e.target.value))} className="w-full cursor-pointer accent-red-500" disabled={engineStatus === 'YOLO_ONNX'}/>
+                  <input type="range" min="1" max="150" step="1" value={minPixelWeight} onChange={(e) => setMinPixelWeight(parseInt(e.target.value))} className="w-full cursor-pointer accent-red-500" disabled={engineStatus === 'ROBOFLOW'}/>
                 </div>
 
                 <div className="flex items-center justify-between border-t border-neutral-800 pt-3">
@@ -717,18 +833,25 @@ export default function Home() {
       </div>
 
       {/* DYNAMIC PIPELINE ENGINE STATUS LOWER FOOTER */}
-      <div className="w-full border-t border-neutral-800 px-6 py-2 bg-neutral-900 flex justify-between items-center text-[10px] tracking-wider text-neutral-400 z-50">
-        <div>CORE PIPELINE DISPATCH OVERLAY</div>
-        <div className="flex items-center gap-2">
-          <span>ACTIVE DETECTION CORE:</span>
-          <span className={`px-2 py-0.5 rounded font-bold text-black ${
-            engineStatus === 'YOLO_ONNX' ? 'bg-emerald-400' :
-            engineStatus === 'PIXEL_BACKUP' ? 'bg-amber-400' : 'bg-neutral-700 text-neutral-300'
-          }`}>
-            {engineStatus === 'YOLO_ONNX' ? "⚡ PRIMARY YOLO PIPELINE" : 
-             engineStatus === 'PIXEL_BACKUP' ? "⚠️ HTML5 PIXEL FALLBACK" : "IDLE"}
-          </span>
+      <div className="w-full border-t border-neutral-800 px-6 py-2 bg-neutral-900 flex flex-col gap-2 text-[10px] tracking-wider text-neutral-400 z-50">
+        <div className="flex justify-between items-center">
+          <div>CORE PIPELINE DISPATCH OVERLAY</div>
+          <div className="flex items-center gap-2">
+            <span>ACTIVE DETECTION CORE:</span>
+            <span className={`px-2 py-0.5 rounded font-bold text-black ${
+              engineStatus === 'ROBOFLOW' ? 'bg-emerald-400' :
+              engineStatus === 'PIXEL_BACKUP' ? 'bg-amber-400' : 'bg-neutral-700 text-neutral-300'
+            }`}>
+              {engineStatus === 'ROBOFLOW' ? "⚡ PRIMARY ROBOFLOW PIPELINE" : 
+               engineStatus === 'PIXEL_BACKUP' ? "⚠️ HTML5 PIXEL FALLBACK" : "IDLE"}
+            </span>
+          </div>
         </div>
+        {lastRoboflowError && (
+          <div className="rounded border border-red-600 bg-red-950/80 px-3 py-2 text-[10px] text-red-200">
+            <span className="font-bold">Roboflow Error:</span> {lastRoboflowError}
+          </div>
+        )}
       </div>
     </main>
   );
