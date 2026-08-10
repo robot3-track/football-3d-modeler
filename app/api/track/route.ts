@@ -10,16 +10,9 @@ function unwrapRoboflowValue(value: any) {
 
 export async function POST(request: Request) {
   try {
-    const { imageBase64 } = await request.json();
+    const { imageBase64, fieldPolygon } = await request.json();
 
-    if (!imageBase64 || typeof imageBase64 !== 'string') {
-      return NextResponse.json(
-        { success: false, error: 'Missing imageBase64' },
-        { status: 400 }
-      );
-    }
-
-    const cleanBase64 = imageBase64.replace(
+    const cleanBase64 = String(imageBase64 || '').replace(
       /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
       ''
     );
@@ -34,6 +27,7 @@ export async function POST(request: Request) {
             type: 'base64',
             value: cleanBase64,
           },
+          field_polygon: JSON.stringify(fieldPolygon ?? []),
         },
       }),
     });

@@ -399,13 +399,13 @@ export default function Home() {
     return canvas.toDataURL('image/jpeg', 0.7);
   };
 
-  const sendRoboflowFrame = async (imageBase64: string) => {
+  const sendRoboflowFrame = async (imageBase64: string, fieldPolygon: Point[]) => {
     console.debug('Sending frame to /api/track');
 
     const res = await fetch('/api/track', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageBase64 })
+      body: JSON.stringify({ imageBase64, fieldPolygon })
     });
 
     const json = await res.json();
@@ -428,7 +428,7 @@ export default function Home() {
       if (!imageBase64) return;
       isRoboflowProcessingRef.current = true;
       try {
-        const fieldPositions = await sendRoboflowFrame(imageBase64);
+        const fieldPositions = await sendRoboflowFrame(imageBase64, polygonPoints);
         const normalized = normalizeRoboflowFieldPositions(fieldPositions, homographyMatrix);
         setLiveFrameData(normalized);
       } catch (error: any) {
