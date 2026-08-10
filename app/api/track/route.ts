@@ -15,8 +15,9 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ success: true, predictions });
 
-  } catch (error: any) {
-    console.error("Internal Worker Error Stack:", error.message);
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    console.error("Internal Worker Error:", error);
+    const message = error instanceof Error ? error.message : String(error);
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
