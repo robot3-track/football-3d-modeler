@@ -5,6 +5,8 @@ type Point = { x: number; y: number };
 const WORKFLOW_URL =
   'https://serverless.roboflow.com/yolo-soccer-data/workflows/soccer-vsoccer-3ezqd-qdvg3-1-yolo11n-t1-logic';
 
+const ROUTE_VERSION = 'track-route-roboflow-fieldpositions-v4';
+
 function unwrapRoboflowValue(value: any) {
   if (value && typeof value === 'object' && 'value' in value) return value.value;
   return value;
@@ -15,11 +17,20 @@ function normalizePolygon(poly: any): Point[] {
 
   return poly
     .map((p) => {
-      if (p && typeof p === 'object' && typeof p.x === 'number' && typeof p.y === 'number') {
+      if (
+        p &&
+        typeof p === 'object' &&
+        typeof p.x === 'number' &&
+        typeof p.y === 'number'
+      ) {
         return { x: p.x, y: p.y };
       }
 
-      if (Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number') {
+      if (
+        Array.isArray(p) &&
+        typeof p[0] === 'number' &&
+        typeof p[1] === 'number'
+      ) {
         return { x: p[0], y: p[1] };
       }
 
@@ -29,6 +40,7 @@ function normalizePolygon(poly: any): Point[] {
 }
 
 function pointInPolygon(pt: Point, polygon: Point[]) {
+  // No polygon means do not filter.
   if (polygon.length < 3) return true;
 
   const { x, y } = pt;
@@ -53,6 +65,7 @@ function pointInPolygon(pt: Point, polygon: Point[]) {
 function boxFromPrediction(prediction: any) {
   if (!prediction || typeof prediction !== 'object') return null;
 
+  // Roboflow detection format: x/y are center coordinates.
   if (
     typeof prediction.x === 'number' &&
     typeof prediction.y === 'number' &&
@@ -67,6 +80,7 @@ function boxFromPrediction(prediction: any) {
     return { minX, minY, maxX, maxY };
   }
 
+  // Alternate xyxy format.
   if (
     typeof prediction.xmin === 'number' &&
     typeof prediction.ymin === 'number' &&
@@ -81,9 +95,36 @@ function boxFromPrediction(prediction: any) {
     };
   }
 
+  // Custom mapper style.
   if (Array.isArray(prediction.bbox_xyxy) && prediction.bbox_xyxy.length === 4) {
     const [minX, minY, maxX, maxY] = prediction.bbox_xyxy;
-    return { minX, minY, maxX, maxY };
+    if (
+      typeof minX === 'number' &&
+      typeof minY === 'number' &&
+      typeof maxX === 'number' &&
+      typeof maxY === 'number'
+    ) {
+      return { minX, minY, maxX, maxY };
+    }
+  }
+
+  // Generic bbox array, assume [x, y, width, height] if present.
+  if (Array.isArray(prediction.bbox) && prediction.bbox.length === 4) {
+    const [x, y, width, height] = prediction.bbox;
+
+    if (
+      typeof x === 'number' &&
+      typeof y === 'number' &&
+      typeof width === 'number' &&
+      typeof height === 'number'
+    ) {
+      return {
+        minX: x,
+        minY: y,
+        maxX: x + width,
+        maxY: y + height,
+      };
+    }
   }
 
   return null;
@@ -125,6 +166,7 @@ function buildFieldPositionsFromRawPredictions(
           : 1;
 
       return {
+        // In HTTP polling mode, this is a per-frame detection id, not a persistent tracker id.
         tracker_id: prediction.tracker_id ?? prediction.detection_id ?? idx,
         class_name: className,
         class_id: typeof prediction.class_id === 'number' ? prediction.class_id : -1,
@@ -152,13 +194,90 @@ function buildFieldPositionsFromRawPredictions(
     .filter(Boolean);
 }
 
+function extractWorkflowOutput(result: any) {
+  if (Array.isArray(result?.outputs)) {
+    return result.outputs[0] ?? {};
+  }
+
+  if (result?.outputs && typeof result.outputs === 'object') {
+    return result.outputs;
+  }
+
+  if (Array.isArray(result)) {
+    return result[0] ?? {};
+  }
+
+  if (result && typeof result === 'object') {
+    return result;
+  }
+
+  return {};
+}
+
+function extractRawPredictions(output: any) {
+  const rawPredictionObject =
+    unwrapRoboflowValue(output.predictions) ??
+    unwrapRoboflowValue(output.model_predictions) ??
+    output.predictions ??
+    output.model_predictions ??
+    {};
+
+  if (Array.isArray(rawPredictionObject?.predictions)) {
+    return {
+      rawPredictionObject,
+      rawPredictions: rawPredictionObject.predictions,
+    };
+  }
+
+  if (Array.isArray(rawPredictionObject)) {
+    return {
+      rawPredictionObject,
+      rawPredictions: rawPredictionObject,
+    };
+  }
+
+  return {
+    rawPredictionObject,
+    rawPredictions: [],
+  };
+}
+
+function extractFrameSize(output: any, rawPredictionObject: any) {
+  const fieldCalibration =
+    unwrapRoboflowValue(output.field_calibration) ??
+    unwrapRoboflowValue(output.fieldCalibration) ??
+    null;
+
+  const outputImage =
+    output.output_image ??
+    output.outputImage ??
+    null;
+
+  return {
+    width:
+      fieldCalibration?.frame_size?.width ??
+      outputImage?.video_metadata?.width ??
+      rawPredictionObject?.image?.width ??
+      rawPredictionObject?.image?.dimensions?.width,
+    height:
+      fieldCalibration?.frame_size?.height ??
+      outputImage?.video_metadata?.height ??
+      rawPredictionObject?.image?.height ??
+      rawPredictionObject?.image?.dimensions?.height,
+  };
+}
+
 export async function POST(request: Request) {
   try {
     const { imageBase64, fieldPolygon } = await request.json();
 
     if (!process.env.ROBOFLOW_API_KEY) {
       return NextResponse.json(
-        { success: false, error: 'Missing ROBOFLOW_API_KEY in .env.local' },
+        {
+          success: false,
+          routeVersion: ROUTE_VERSION,
+          error: 'Missing ROBOFLOW_API_KEY in .env.local or Vercel environment variables',
+        },
         { status: 500 }
       );
     }
@@ -170,7 +289,11 @@ export async function POST(request: Request) {
 
     if (!cleanBase64) {
       return NextResponse.json(
-        { success: false, error: 'Missing imageBase64' },
+        {
+          success: false,
+          routeVersion: ROUTE_VERSION,
+          error: 'Missing imageBase64',
+        },
         { status: 400 }
       );
     }
@@ -179,7 +302,10 @@ export async function POST(request: Request) {
 
     const rfRes = await fetch(WORKFLOW_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      cache: 'no-store',
       body: JSON.stringify({
         api_key: process.env.ROBOFLOW_API_KEY,
         inputs: {
@@ -192,87 +318,104 @@ export async function POST(request: Request) {
       }),
     });
 
-    const result = await rfRes.json();
+    let result: any = null;
+
+    try {
+      result = await rfRes.json();
+    } catch {
+      const text = await rfRes.text().catch(() => '');
+      return NextResponse.json(
+        {
+          success: false,
+          routeVersion: ROUTE_VERSION,
+          error: 'Roboflow returned a non-JSON response',
+          status: rfRes.status,
+          responseText: text,
+        },
+        { status: 500 }
+      );
+    }
 
     if (!rfRes.ok) {
       return NextResponse.json(
         {
           success: false,
+          routeVersion: ROUTE_VERSION,
           error: 'Roboflow Workflow request failed',
+          workflowUrl: WORKFLOW_URL,
           details: result,
         },
         { status: rfRes.status }
       );
     }
 
-    const output = result?.outputs?.[0] ?? {};
+    const output = extractWorkflowOutput(result);
 
     const workflowFieldPositions =
       unwrapRoboflowValue(output.field_positions) ??
       unwrapRoboflowValue(output.fieldPositions) ??
       [];
 
-    const rawPredictionObject =
-      unwrapRoboflowValue(output.predictions) ??
-      output.predictions ??
-      {};
+    const { rawPredictionObject, rawPredictions } = extractRawPredictions(output);
+    const frameSize = extractFrameSize(output, rawPredictionObject);
 
-    const rawPredictions = Array.isArray(rawPredictionObject?.predictions)
-      ? rawPredictionObject.predictions
-      : Array.isArray(rawPredictionObject)
-      ? rawPredictionObject
-      : [];
-
-    const frameSize = {
-      width:
-        output?.field_calibration?.frame_size?.width ??
-        output?.output_image?.video_metadata?.width ??
-        rawPredictionObject?.image?.width,
-      height:
-        output?.field_calibration?.frame_size?.height ??
-        output?.output_image?.video_metadata?.height ??
-        rawPredictionObject?.image?.height,
-    };
+    const fallbackFieldPositions = buildFieldPositionsFromRawPredictions(
+      rawPredictions,
+      normalizedFieldPolygon,
+      frameSize
+    );
 
     const fieldPositions =
       Array.isArray(workflowFieldPositions) && workflowFieldPositions.length > 0
         ? workflowFieldPositions
-        : buildFieldPositionsFromRawPredictions(
-            rawPredictions,
-            normalizedFieldPolygon,
-            frameSize
-          );
+        : fallbackFieldPositions;
 
     const trackedPredictions =
       unwrapRoboflowValue(output.tracked_predictions) ??
-      unwrapRoboflowValue(output.predictions) ??
+      unwrapRoboflowValue(output.trackedPredictions) ??
       [];
 
     const fieldCalibration =
       unwrapRoboflowValue(output.field_calibration) ??
       unwrapRoboflowValue(output.fieldCalibration) ??
-      null;
-
-    const outputImage = unwrapRoboflowValue(output.output_image) ?? null;
+      {};
 
     return NextResponse.json({
       success: true,
+      routeVersion: ROUTE_VERSION,
+      workflowUrl: WORKFLOW_URL,
+
       fieldPositions,
       trackedPredictions,
+
       fieldCalibration: {
         ...fieldCalibration,
         route_fallback_used:
           Array.isArray(workflowFieldPositions) && workflowFieldPositions.length === 0,
         raw_predictions_count: rawPredictions.length,
+        workflow_field_positions_count: Array.isArray(workflowFieldPositions)
+          ? workflowFieldPositions.length
+          : 0,
+        fallback_field_positions_count: fallbackFieldPositions.length,
         field_positions_count: Array.isArray(fieldPositions) ? fieldPositions.length : 0,
         field_polygon_points: normalizedFieldPolygon.length,
+        frame_size_from_route: frameSize,
       },
-      outputImage,
+
       raw: output,
     });
   } catch (error: unknown) {
     console.error('Internal Worker Error:', error);
+
     const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+
+    return NextResponse.json(
+      {
+        success: false,
+        routeVersion: ROUTE_VERSION,
+        error: message,
+      },
+      { status: 500 }
+    );
   }
 }
