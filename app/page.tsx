@@ -124,6 +124,21 @@ function isInsidePolygon(pt: { x: number; y: number }, polygon: Point[]) {
   return inside;
 }
 
+function orderPointsAroundCenter(points: Point[]): Point[] {
+  if (points.length <= 3) return points;
+
+  const center = points.reduce(
+    (acc, p) => ({ x: acc.x + p.x / points.length, y: acc.y + p.y / points.length }),
+    { x: 0, y: 0 }
+  );
+
+  return [...points].sort((a, b) => {
+    const angleA = Math.atan2(a.y - center.y, a.x - center.x);
+    const angleB = Math.atan2(b.y - center.y, b.x - center.x);
+    return angleA - angleB;
+  });
+}
+
 // Helper: Convert RGB to HSV for Grass Removal
 function rgbToHsv(r: number, g: number, b: number) {
   r /= 255; g /= 255; b /= 255;
@@ -320,10 +335,13 @@ export default function Home() {
 
     rawPositions.forEach((item: any, idx: number) => {
       const className = String(item.class_name ?? '').toLowerCase();
-      const trackerId =
+      const trackerIdValue =
         item.tracker_id !== undefined && item.tracker_id !== null
-          ? String(item.tracker_id)
-          : `rf_${idx}`;
+          ? item.tracker_id
+          : item.detection_id !== undefined && item.detection_id !== null
+          ? item.detection_id
+          : idx;
+      const trackerId = String(trackerIdValue);
 
       const confidence =
         typeof item.confidence === 'number' ? item.confidence : 1;
@@ -363,7 +381,7 @@ export default function Home() {
           ? 'Light'
           : 'Dark';
 
-      const id = `rf_${trackerId}`;
+      const id = `rf_${trackerId}_${idx}`;
 
       players[id] = {
         id,
@@ -436,7 +454,8 @@ export default function Home() {
       if (!imageBase64) return;
       isRoboflowProcessingRef.current = true;
       try {
-        const fieldPositions = await sendRoboflowFrame(imageBase64, polygonPointsRef.current);
+        const orderedBoundary = orderPointsAroundCenter(polygonPointsRef.current);
+        const fieldPositions = await sendRoboflowFrame(imageBase64, orderedBoundary);
         const normalized = normalizeRoboflowFieldPositions(fieldPositions, homographyMatrixRef.current);
         setLiveFrameData(normalized);
       } catch (error: any) {
